@@ -119,6 +119,8 @@ def test_negation_of_zero_polarity_with_active_emotion(model):
 def test_negation_scope_over_coordination(model):
     assert polarity(model, "The movie is not good or exciting.") < 0
     assert polarity(model, "The movie is not good, but exciting.") > 0
+    assert polarity(model, "I don't like the food and I love the music.") > 0
+    assert polarity(model, "She is not happy and he is happy.") > 0
 
 def test_interjection_uses_sentiwordnet_senses(model):
     units = model.extract_syntactic_units("Alas, the plan failed.")

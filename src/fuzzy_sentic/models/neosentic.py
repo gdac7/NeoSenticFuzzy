@@ -37,6 +37,8 @@ _CONTENT_POS = {"ADJ": wn.ADJ, "VERB": wn.VERB, "NOUN": wn.NOUN, "ADV": wn.ADV, 
 # A negação de um verbo/cópula se estende aos seus complementos ("is not good")
 _NEGATION_SCOPE_DEPS = {"acomp", "xcomp", "ccomp", "attr", "dobj", "oprd"}
 _MODIFIER_DEPS = {"advmod", "npadvmod", "neg", "det", "preconj"}
+# Um conj com sujeito próprio é outra oração ("I don't like X and I love Y"): a negação não passa
+_SUBJECT_DEPS = {"nsubj", "nsubjpass", "csubj", "expl"}
 
 
 def sugeno_attenuation(x: Any, lam: float) -> Any:
@@ -125,7 +127,9 @@ class NeoSenticFuzzy(SenticPipelineInterface):
         node = token
         while node.head is not node:
             if node.dep_ == "conj":
-                if self._is_adversative_conj(node):
+                if self._is_adversative_conj(node) or any(
+                    c.dep_ in _SUBJECT_DEPS for c in node.children
+                ):
                     break
             elif node.dep_ not in _NEGATION_SCOPE_DEPS:
                 break
