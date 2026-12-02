@@ -26,6 +26,8 @@ from src.fuzzy_sentic.config import (
     NEO_YAGER_W,
     OPPOSITE_PAIRS,
     POLARITY_ANCHORED_DIMENSIONS,
+    NEO_ADVERSATIVES,
+    NEO_CONCESSIVE_WEIGHT
 )
 from src.fuzzy_sentic.interfaces import SenticPipelineInterface
 from src.fuzzy_sentic.text_utils import ensure_nltk_resources, normalize_tweet
@@ -35,6 +37,8 @@ _CONTENT_POS = {"ADJ": wn.ADJ, "VERB": wn.VERB, "NOUN": wn.NOUN, "ADV": wn.ADV, 
 # A negação de um verbo/cópula se estende aos seus complementos ("is not good")
 _NEGATION_SCOPE_DEPS = {"acomp", "xcomp", "ccomp", "attr", "dobj", "oprd"}
 _MODIFIER_DEPS = {"advmod", "npadvmod", "neg", "det", "preconj"}
+# Um conj com sujeito próprio é outra oração ("I don't like X and I love Y"): a negação não passa
+_SUBJECT_DEPS = {"nsubj", "nsubjpass", "csubj", "expl"}
 
 
 def sugeno_attenuation(x: Any, lam: float) -> Any:
@@ -91,6 +95,20 @@ class NeoSenticFuzzy(SenticPipelineInterface):
             return ("hedge", NEO_HEDGES[lemma])
         return None
 
+    @staticmethod
+    def _is_adversative_conj(node: Any) -> bool:
+        if node.dep_ != "conj" or node.head is node:
+            return False
+        head_adv = any(
+            c.dep_ == "cc" and c.lemma_.lower() in NEO_ADVERSATIVES
+            for c in node.head.children
+        )
+        local_adv = any(
+            c.dep_ in {"cc", "advmod"} and c.lemma_.lower() in NEO_ADVERSATIVES
+            for c in node.children
+        )
+        return head_adv or local_adv
+
     def _collect_modifiers(self, token: Any) -> List[Tuple[str, float]]:
         """Modificadores do token, do mais próximo ao mais distante (ordem de aplicação)."""
         local = []
@@ -98,23 +116,72 @@ class NeoSenticFuzzy(SenticPipelineInterface):
             modifier = self._modifier_of(child)
             if modifier is not None:
                 local.append((abs(child.i - token.i), modifier))
+                if modifier[0] == "hedge":
+                    for grandchild in child.children:
+                        gc_mod = self._modifier_of(grandchild)
+                        if gc_mod == ("neg", 0.0):
+                            local.append((abs(grandchild.i - token.i), gc_mod))
+
         modifiers = [m for _, m in sorted(local, key=lambda item: item[0])]
 
         node = token
-        while node.dep_ in _NEGATION_SCOPE_DEPS and node.head is not node:
+        while node.head is not node:
+            if node.dep_ == "conj":
+                if self._is_adversative_conj(node) or any(
+                    c.dep_ in _SUBJECT_DEPS for c in node.children
+                ):
+                    break
+            elif node.dep_ not in _NEGATION_SCOPE_DEPS:
+                break
             node = node.head
             if any(self._modifier_of(c) == ("neg", 0.0) for c in node.children):
                 modifiers.append(("neg", 0.0))
         return modifiers
 
+    def _concessive_token_indices(self, span: Any) -> set[int]:
+        """
+        Identifica os índices (tok.i) dos tokens pertencentes a orações
+        concedidas via estrutura de dependências (advcl/mark e conj/cc).
+        """
+        concessive: set[int] = set()
+
+        for tok in span:
+            # Caso 1: Oração subordinada concessiva ("Although X, Y" ou "Y, although X")
+            if tok.dep_ == "advcl" and any(
+                c.dep_ == "mark" and c.lemma_.lower() in NEO_ADVERSATIVES
+                for c in tok.children
+            ):
+                concessive.update(t.i for t in tok.subtree)
+
+            # Caso 2: Oração coordenada adversativa ("X, but Y" ou "X, however Y")
+            elif tok.dep_ in {"conj", "parataxis"} and tok.head is not tok:
+                has_head_cc = any(
+                    c.dep_ == "cc" and c.lemma_.lower() in NEO_ADVERSATIVES
+                    for c in tok.head.children
+                )
+                has_local_adv = any(
+                    c.dep_ in {"cc", "advmod"} and c.lemma_.lower() in NEO_ADVERSATIVES
+                    for c in tok.children
+                )
+                if has_head_cc or has_local_adv:
+                    excluded = {t.i for t in tok.subtree}
+                    concessive.update(
+                        t.i for t in tok.head.subtree if t.i not in excluded
+                    )
+
+        return concessive
+
     def _units_from_span(self, span: Any) -> List[Dict[str, Any]]:
+        concessive_ids = self._concessive_token_indices(span)
         units = []
+
         for token in span:
             lemma = token.lemma_.lower()
-            if token.pos_ not in _CONTENT_POS or not token.is_alpha or token.is_stop:
+            if token.pos_ not in _CONTENT_POS or not token.is_alpha:
                 continue
             if self._modifier_of(token) is not None or lemma in NEO_NEGATORS:
                 continue
+
             units.append({
                 "word": token.lower_,
                 "lemma": lemma,
@@ -122,15 +189,15 @@ class NeoSenticFuzzy(SenticPipelineInterface):
                 "wn_pos": _CONTENT_POS[token.pos_],
                 "modifiers": self._collect_modifiers(token),
                 "sentence": span.text,
+                "weight": NEO_CONCESSIVE_WEIGHT if token.i in concessive_ids else 1.0,
             })
+
         return units
 
     def extract_syntactic_units(self, sentence: str) -> List[Dict[str, Any]]:
         return self._units_from_span(self.nlp(sentence))
 
     def _senses(self, unit: Dict[str, Any]) -> List[Any]:
-        if unit["wn_pos"] is None:
-            return []
         return list(swn.senti_synsets(unit["lemma"], unit["wn_pos"]))
 
     @staticmethod
@@ -163,9 +230,14 @@ class NeoSenticFuzzy(SenticPipelineInterface):
         scores = np.array([s.pos_score() - s.neg_score() for s in senses])
         return float(weights @ scores)
 
-    def compute_emotional_similarity_table(self, unit: Dict[str, Any]) -> np.ndarray:
+    def _emotional_query_text(self, unit: Dict[str, Any]) -> str:
         sense = unit.get("sense")
-        text = self._gloss(unit, sense) if sense is not None else unit["word"]
+        if sense is not None:
+            return self._gloss(unit, sense)
+        return f"{unit['word']}: affective expression in '{unit['sentence']}'"
+
+    def compute_emotional_similarity_table(self, unit: Dict[str, Any]) -> np.ndarray:
+        text = self._emotional_query_text(unit)
         sims = self._labels @ self._embed([text])[0]
         table = np.clip((sims - NEO_EMOTION_THETA) / (1.0 - NEO_EMOTION_THETA), 0.0, 1.0)
         table = table.reshape(4, 6).T.copy()
@@ -190,20 +262,26 @@ class NeoSenticFuzzy(SenticPipelineInterface):
     ) -> Tuple[float, np.ndarray]:
         emo_table = emo_table.copy()
         for kind, alpha in modifiers:
-            sign = np.sign(polarity)
-            strength = abs(polarity)
             if kind == "hedge":
+                sign = np.sign(polarity)
+                strength = abs(polarity)
                 polarity = float(sign * strength ** (1.0 / alpha))
                 active = emo_table > 0
                 emo_table[active] = emo_table[active] ** (1.0 / alpha)
             else:
-                lam = NEO_SUGENO_LAMBDA_POS if polarity > 0 else NEO_SUGENO_LAMBDA_NEG
-                polarity = float(-sign * sugeno_attenuation(strength, lam))
                 negated = np.zeros_like(emo_table)
                 for pos_idx, neg_idx in OPPOSITE_PAIRS:
                     negated[pos_idx] = sugeno_attenuation(emo_table[neg_idx], NEO_SUGENO_LAMBDA_EMOTION)
                     negated[neg_idx] = sugeno_attenuation(emo_table[pos_idx], NEO_SUGENO_LAMBDA_EMOTION)
                 emo_table = negated
+
+                if np.isclose(polarity, 0.0) and emo_table.any():
+                    polarity = float(emo_table[:3].max() - emo_table[3:].max())
+                else:
+                    sign = np.sign(polarity)
+                    strength = abs(polarity)
+                    lam = NEO_SUGENO_LAMBDA_POS if polarity > 0 else NEO_SUGENO_LAMBDA_NEG
+                    polarity = float(-sign * sugeno_attenuation(strength, lam))
         return polarity, emo_table
 
     def _union(self, tables: Iterable[np.ndarray]) -> np.ndarray:
@@ -217,7 +295,19 @@ class NeoSenticFuzzy(SenticPipelineInterface):
     ) -> Tuple[float, np.ndarray]:
         polarity = iowa(u["polarity"] for u in units)
         emo = self._union(u["emo_table"] for u in units)
-        return polarity, np.where(emo >= self.alpha_cut, emo, 0.0)
+        return polarity, emo
+
+    @staticmethod
+    def _aggregate_emotion_tables(tables: List[np.ndarray]) -> np.ndarray:
+        """Agrega as matrizes (6, 4) entre sentenças via IOWA célula a célula."""
+        if not tables:
+            return np.zeros((6, 4))
+        stacked = np.stack(tables, axis=0)
+        aggregated = np.zeros((6, 4))
+        for row in range(6):
+            for col in range(4):
+                aggregated[row, col] = iowa(stacked[:, row, col])
+        return aggregated
 
     def _analyze_units(self, units: List[Dict[str, Any]]) -> None:
         texts = [u["sentence"] for u in units]
@@ -227,15 +317,16 @@ class NeoSenticFuzzy(SenticPipelineInterface):
 
         for u in units:
             u["polarity"] = self.compute_unit_polarity(u)
-        sense_texts = [
-            self._gloss(u, u["sense"]) if u["sense"] is not None else u["word"] for u in units
-        ]
+        sense_texts = [self._emotional_query_text(u) for u in units]
         self._embed(sense_texts)
         for u in units:
             emo = self.compute_emotional_similarity_table(u)
-            u["polarity"], u["emo_table"] = self.apply_fuzzy_modifiers(
+            pol, emo = self.apply_fuzzy_modifiers(
                 u["polarity"], emo, u["modifiers"]
             )
+            w = u.get("weight", 1.0)
+            u["polarity"] = pol * w
+            u["emo_table"] = emo * w
 
     def analyze_text(self, text: str) -> Tuple[float, np.ndarray]:
         doc = self.nlp(normalize_tweet(text))
@@ -244,4 +335,5 @@ class NeoSenticFuzzy(SenticPipelineInterface):
 
         results = [self.aggregate_phrase(units) for units in sentences if units]
         total_polarity = iowa(p for p, _ in results)
-        return total_polarity, self._union(e for _, e in results)
+        total_emo = self._aggregate_emotion_tables([e for _, e in results])
+        return total_polarity, np.where(total_emo >= self.alpha_cut, total_emo, 0.0)

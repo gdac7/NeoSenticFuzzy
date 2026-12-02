@@ -65,6 +65,14 @@ def test_negation_and_hedges(model):
     assert polarity(model, "The movie is very good.") > good
     assert polarity(model, "The movie is slightly good.") < good
 
+def test_compound_negation_and_hedge(model):
+    good = polarity(model, "The movie is good.")
+    assert polarity(model, "The movie is not very good.") < 0
+    assert polarity(model, "Not very good.") < 0
+    assert polarity(model, "The movie is not very good.") < good
+
+    _, emo_table = model.analyze_text("Not very good.")
+    assert emo_table[3:, 0].sum() >= emo_table[:3, 0].sum()
 
 def test_negation_scope_through_dependencies(model):
     assert polarity(model, "I don't think it's good.") < 0
@@ -78,3 +86,47 @@ def test_opposite_emotions_do_not_coexist(model):
         table = unit["emo_table"]
         for pos_idx, neg_idx in [(0, 5), (1, 4), (2, 3)]:
             assert np.all((table[pos_idx] == 0) | (table[neg_idx] == 0))
+
+def test_affective_stopwords_are_preserved(model):
+    units = model.extract_syntactic_units("I feel alone.")
+    assert any(u["lemma"] == "alone" for u in units)
+    assert polarity(model, "I feel well.") > 0
+    
+def test_adversative_and_concessive_clauses(model):
+    assert polarity(model, "The acting is wonderful, but the ending is terrible.") < 0
+    assert polarity(model, "Although the acting was wonderful, the ending was terrible.") < 0
+    assert polarity(model, "The ending was terrible, although the acting was wonderful.") < 0
+
+def test_oov_contextual_emotion_projection(model):
+    units = model.extract_syntactic_units("That joke was really cringeworthy.")
+    model._analyze_units(units)
+
+    oov_unit = next(u for u in units if u["sense"] is None)
+    assert oov_unit["word"] == "cringeworthy"
+    assert "That joke was really cringeworthy." in model._emotional_query_text(oov_unit)
+    assert oov_unit["emo_table"].max() > 0.0
+    assert oov_unit["emo_table"][3:].max() > oov_unit["emo_table"][:3].max()
+
+def test_negation_of_zero_polarity_with_active_emotion(model):
+    emo = np.zeros((6, 4))
+    emo[1, 0] = 0.6
+    pol, negated_emo = model.apply_fuzzy_modifiers(0.0, emo, [("neg", 0.0)])
+
+    assert pol < 0.0
+    assert negated_emo[4, 0] > 0.0
+    assert pol == pytest.approx(-negated_emo[4, 0])
+
+def test_negation_scope_over_coordination(model):
+    assert polarity(model, "The movie is not good or exciting.") < 0
+    assert polarity(model, "The movie is not good, but exciting.") > 0
+    assert polarity(model, "I don't like the food and I love the music.") > 0
+    assert polarity(model, "She is not happy and he is happy.") > 0
+
+def test_interjection_uses_sentiwordnet_senses(model):
+    units = model.extract_syntactic_units("Alas, the plan failed.")
+    model._analyze_units(units)
+
+    alas_unit = next(u for u in units if u["lemma"] == "alas")
+    assert alas_unit["pos"] == "INTJ"
+    assert alas_unit["sense"] is not None
+    assert alas_unit["polarity"] < 0
