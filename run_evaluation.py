@@ -96,9 +96,11 @@ def main() -> None:
     manual_test = load_sentiment140_test(TEST_CSV)
 
     print("Inicializando pipelines...")
+    # alpha_cut = 0 preserva a tabela emocional completa para os cortes da Figura 2
+    # (0.2 e 0.8); com 0.5 o corte 0.2 contaria só as emoções acima de 0.5.
     models = {
-        "Baseline (2014)": LoiaSenatoreBaseline(alpha_cut=0.5),
-        "NeoSenticFuzzy": NeoSenticFuzzy(alpha_cut=0.5),
+        "Baseline (2014)": LoiaSenatoreBaseline(alpha_cut=0.0),
+        "NeoSenticFuzzy": NeoSenticFuzzy(alpha_cut=0.0),
     }
 
     print("\n=== 1. AMOSTRA ESTRATIFICADA (5.000 TWEETS) ===")
